@@ -383,5 +383,106 @@ eq(#export_requests, 3, "300+300 would exceed 500, so one book per request")
 settings_store.api_key = nil
 eq(target:export({ booknotes }), false, "no key, no export")
 
+-- ---------------------------------------------------------------- reading time
+local Reading = require("screvi_reading")
+do
+    local s = Reading.new({ name = "B", author = "A" }, 1000, 10, "sid")
+    Reading.input(s, 1030, 12)      -- 30s of reading
+    Reading.input(s, 1530, 15)      -- 500s gap: only IDLE counts
+    eq(Reading.activeSeconds(s, 1530), 30 + Reading.IDLE, "idle gap capped")
+    Reading.pause(s, 1540)          -- sleep
+    eq(Reading.activeSeconds(s, 5000), 30 + Reading.IDLE + 10, "sleep never counts")
+    Reading.resume(s, 5000)
+    local hb = Reading.heartbeat(s, 5010, nil)
+    eq(hb.activeSeconds, 30 + Reading.IDLE + 20, "resume counts as input")
+    eq(hb.progressStart, 10, "progress start")
+    eq(hb.progressEnd, 15, "progress end")
+    eq(hb.device, "koreader", "device")
+    eq(hb.book.title, "B", "book by title without an id")
+    eq(hb.sourceId, nil, "no id yet")
+    eq(Reading.heartbeat(s, 5010, nil), nil, "unchanged total not resent")
+    eq(Reading.heartbeat(s, 5011, "id-1").sourceId, "id-1", "known id used")
+    local short = Reading.new({ name = "B" }, 0, nil)
+    eq(Reading.heartbeat(short, 15, nil), nil, "under 20s skipped")
+    check(Reading.newId():match("^%x+%-%x+%-4%x+%-[89ab]%x+%-%x+$"), "uuid v4 shape")
+    eq(Reading.percent(50, 200), 25, "percent")
+    eq(Reading.percent(1, 0), nil, "no pages, no percent")
+    eq(Reading.outcome(404, 0, 10 * 86400), "keep", "unknown book kept")
+    eq(Reading.outcome(404, 0, 31 * 86400), "drop", "kept a month at most")
+    eq(Reading.outcome(400, 0, 0), "drop", "bad request dropped")
+    eq(Reading.outcome(503, 0, 0), "keep", "server error kept")
+end
+
+do
+    local clock = 10000
+    Screvi.now = function() return clock end
+    settings_store.api_key = "sk_live_paired"
+    settings_store.reading_pending = nil
+    settings_store.source_ids = nil
+    scheduled = {}
+    local ui = {
+        document = { file = "/books/Meditations.epub", getPageCount = function() return 200 end },
+        doc_props = modern.doc_props,
+        getCurrentPage = function() return 20 end,
+    }
+    settings_store.auto_sync = false
+    ticks = {}
+    local rp = newPlugin(ui)
+    rp:onReaderReady()
+    eq(rp.reading.progress_start, 10, "start progress from the open page")
+    eq(#scheduled, 1, "heartbeat scheduled")
+    eq(scheduled[1].secs, 60, "every minute")
+
+    clock = clock + 50; rp:onPageUpdate(30)
+    -- offline: queued, nothing sent
+    online = false
+    http_log = {}
+    clock = clock + 10; rp:readingHeartbeat()
+    eq(#http_log, 0, "offline: no request")
+    check(next(rp.reading_pending) ~= nil, "offline: queued")
+
+    -- online: sent by title, the server's match is remembered
+    online = true
+    http_responses = { { 200, '{"id":"r1","activeSeconds":70,"sourceId":"src-1"}' } }
+    clock = clock + 10; rp:onPageUpdate(31)
+    clock = clock + 5; rp:readingHeartbeat()
+    eq(#http_log, 1, "one heartbeat")
+    local req = http_log[1]
+    check(req.url:find("/api/reading%-sessions$"), "reading url")
+    eq(req.headers["X-API-Key"], "sk_live_paired", "api key header")
+    check(req.source:find('"title":"Meditations"'), "book title sent")
+    check(req.source:find('"activeSeconds":75'), "cumulative seconds: " .. req.source)
+    check(req.source:find('"progressEnd":16'), "progress end sent")
+    eq(next(rp.reading_pending), nil, "queue emptied")
+    eq(rp.source_ids["Meditations\0Marcus Aurelius, Gregory Hays"], "src-1", "source id cached")
+
+    -- next heartbeat goes by id
+    http_log = {}
+    http_responses = { { 200, '{"id":"r1"}' } }
+    clock = clock + 30; rp:onPageUpdate(32)
+    clock = clock + 5; rp:readingHeartbeat()
+    check(http_log[1].source:find('"sourceId":"src-1"', 1, true), "id used once known")
+    check(not http_log[1].source:find('"book"'), "no title once known")
+
+    -- a book Screvi doesn't have: kept for later
+    http_log = {}
+    http_responses = { { 404, '{"error":"Book not found"}' } }
+    clock = clock + 30; rp:onPageUpdate(33)
+    rp.source_ids = {}
+    rp:onSuspend()
+    clock = clock + 3600; rp:onResume()
+    rp:onCloseDocument()
+    for _, f in ipairs(ticks) do f() end
+    ticks = {}
+    eq(#http_log, 1, "sent on close")
+    check(next(rp.reading_pending) ~= nil, "404 kept in the queue")
+    check(settings_store.reading_pending ~= nil, "queue persisted")
+    eq(rp.reading, nil, "session ended")
+    local beats = 0
+    for _, sch in ipairs(scheduled) do if sch.f == rp.reading_beat then beats = beats + 1 end end
+    eq(beats, 0, "heartbeat unscheduled")
+    Screvi.now = os.time
+end
+
 print(string.format("%d passed, %d failed", passed, failures))
 os.exit(failures == 0 and 0 or 1)

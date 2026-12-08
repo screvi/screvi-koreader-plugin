@@ -9,6 +9,7 @@ local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
+local Reading = require("screvi_reading")
 local md5 = require("ffi/sha2").md5
 local rapidjson = require("rapidjson")
 local T = require("ffi/util").template
@@ -20,6 +21,7 @@ local Screvi = WidgetContainer:extend{
 }
 
 local API_URL = "https://api.screvi.com/api/extension/import"
+local READING_URL = "https://api.screvi.com/api/reading-sessions"
 local PAIRING_URL = "https://api.screvi.com/api/device-pairing"
 local USER_AGENT = "screvi-koreader/1.2"
 local SETTINGS_FILE = "screvi_settings.lua"
@@ -42,6 +44,10 @@ function Screvi:init()
     for hash in pairs(self.synced_hashes) do
         if #hash ~= 32 then self.synced_hashes[hash] = nil end
     end
+    -- Reading sessions not yet accepted by Screvi (offline, or a book it
+    -- doesn't have yet), and the Screvi id of each book we've matched.
+    self.reading_pending = self.settings:readSetting("reading_pending", {})
+    self.source_ids = self.settings:readSetting("source_ids", {})
     Screvi.instance = self
     Screvi.registerExporter()
     self:onDispatcherRegisterActions()
@@ -74,6 +80,18 @@ function Screvi:onScreviSyncAll()
 end
 
 function Screvi:onCloseDocument()
+    self:endReadingSession()
+    self:autoSyncOnClose()
+    -- After the auto-sync (if any): a book it just created can now take its time.
+    if self:hasApiKey() and NetworkMgr:isConnected() and next(self.reading_pending) then
+        UIManager:nextTick(function()
+            local ok, err = pcall(self.flushReading, self)
+            if not ok then logger.warn("Screvi: reading flush failed:", err) end
+        end)
+    end
+end
+
+function Screvi:autoSyncOnClose()
     if not self.auto_sync or not self:hasApiKey() then return end
     -- Never prompt for Wi-Fi when leaving a book: if we're offline, the
     -- highlights stay unsynced and go out with the next sync.
@@ -91,6 +109,127 @@ function Screvi:onCloseDocument()
         local sent_ok, err = pcall(self.upload, self, sources, true)
         if not sent_ok then logger.warn("Screvi: auto-sync failed:", err) end
     end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Reading time (screvi_reading.lua has the rules)
+-- ---------------------------------------------------------------------------
+
+--- Overridable in tests.
+Screvi.now = os.time
+
+function Screvi.bookKey(book)
+    return book.name .. "\0" .. (book.author or "")
+end
+
+function Screvi:currentPercent(pageno)
+    local doc = self.ui and self.ui.document
+    if not doc then return nil end
+    local ok, total = pcall(doc.getPageCount, doc)
+    if not ok then return nil end
+    if not pageno and self.ui.getCurrentPage then
+        local ok_page, page = pcall(self.ui.getCurrentPage, self.ui)
+        pageno = ok_page and page or nil
+    end
+    return Reading.percent(pageno, total)
+end
+
+function Screvi:onReaderReady()
+    if not self.ui or not self.ui.document then return end
+    local book = Screvi.bookFromProps(self.ui.doc_props, self.ui.document.file)
+    self.reading = Reading.new(book, Screvi.now(), self:currentPercent())
+    self.reading_beat = function()
+        self:readingHeartbeat()
+        UIManager:scheduleIn(Reading.HEARTBEAT, self.reading_beat)
+    end
+    UIManager:scheduleIn(Reading.HEARTBEAT, self.reading_beat)
+end
+
+function Screvi:onPageUpdate(pageno)
+    if self.reading then Reading.input(self.reading, Screvi.now(), self:currentPercent(pageno)) end
+end
+
+function Screvi:onPosUpdate(_pos, pageno)
+    if self.reading then Reading.input(self.reading, Screvi.now(), self:currentPercent(pageno)) end
+end
+
+function Screvi:onSuspend()
+    if not self.reading then return end
+    Reading.pause(self.reading, Screvi.now())
+    self:queueReading()
+    self:saveReadingPending()
+end
+
+function Screvi:onResume()
+    if self.reading then Reading.resume(self.reading, Screvi.now()) end
+end
+
+--- Queue the session's latest total. One entry per session: newer replaces older.
+function Screvi:queueReading()
+    local s = self.reading
+    if not s then return false end
+    local key = Screvi.bookKey(s.book)
+    local body = Reading.heartbeat(s, Screvi.now(), self.source_ids[key])
+    if not body then return false end
+    local prev = self.reading_pending[s.id]
+    self.reading_pending[s.id] = { body = body, book_key = key, queued_at = prev and prev.queued_at or Screvi.now() }
+    Reading.trim(self.reading_pending)
+    return true
+end
+
+function Screvi:saveReadingPending()
+    self.settings:saveSetting("reading_pending", self.reading_pending)
+    self.settings:saveSetting("source_ids", self.source_ids)
+    self.settings:flush()
+end
+
+--- Every minute while a book is open. Never turns Wi-Fi on: offline time waits in the queue.
+function Screvi:readingHeartbeat()
+    self:queueReading()
+    if next(self.reading_pending) and self:hasApiKey() and NetworkMgr:isConnected() then
+        local ok, err = pcall(self.flushReading, self)
+        if not ok then logger.warn("Screvi: reading heartbeat failed:", err) end
+    end
+end
+
+function Screvi:endReadingSession()
+    if not self.reading then return end
+    if self.reading_beat then UIManager:unschedule(self.reading_beat) end
+    Reading.pause(self.reading, Screvi.now())
+    self:queueReading()
+    self.reading, self.reading_beat = nil, nil
+    self:saveReadingPending()
+end
+
+--- Send every queued session. Returns how many Screvi accepted.
+function Screvi:flushReading()
+    if not self:hasApiKey() then return 0 end
+    local now, done, changed = Screvi.now(), 0, false
+    for id, entry in pairs(self.reading_pending) do
+        -- A book matched since this was queued goes by id now.
+        local known = self.source_ids[entry.book_key]
+        if known and entry.body.book then
+            entry.body.book = nil
+            entry.body.sourceId = known
+        end
+        local code, res = self:postJson(READING_URL, entry.body, { ["X-API-Key"] = self.api_key }, 5, 10)
+        if not code then break end -- offline: try them all again later
+        local outcome = Reading.outcome(code, entry.queued_at, now)
+        if outcome ~= "keep" then
+            self.reading_pending[id] = nil
+            changed = true
+        end
+        if outcome == "done" then
+            done = done + 1
+            if type(res.sourceId) == "string" and res.sourceId ~= "" and self.source_ids[entry.book_key] ~= res.sourceId then
+                self.source_ids[entry.book_key] = res.sourceId
+            end
+        else
+            logger.dbg("Screvi: reading session", code, outcome)
+        end
+    end
+    if changed then self:saveReadingPending() end
+    return done
 end
 
 -- ---------------------------------------------------------------------------
@@ -230,7 +369,7 @@ end
 -- ---------------------------------------------------------------------------
 
 --- POST a JSON body. Returns the HTTP status (nil when unreachable) and the decoded body.
-function Screvi:postJson(url, body)
+function Screvi:postJson(url, body, extra_headers, block_timeout, total_timeout)
     local http = require("socket.http")
     local ltn12 = require("ltn12")
     local socket = require("socket")
@@ -238,15 +377,17 @@ function Screvi:postJson(url, body)
 
     local payload = rapidjson.encode(body)
     local sink = {}
-    socketutil:set_timeout(10, 15)
+    local headers = {
+        ["Content-Type"] = "application/json",
+        ["Content-Length"] = tostring(#payload),
+        ["User-Agent"] = USER_AGENT,
+    }
+    for k, v in pairs(extra_headers or {}) do headers[k] = v end
+    socketutil:set_timeout(block_timeout or 10, total_timeout or 15)
     local code = socket.skip(1, http.request{
         url = url,
         method = "POST",
-        headers = {
-            ["Content-Type"] = "application/json",
-            ["Content-Length"] = tostring(#payload),
-            ["User-Agent"] = USER_AGENT,
-        },
+        headers = headers,
         source = ltn12.source.string(payload),
         sink = ltn12.sink.table(sink),
     })
@@ -782,6 +923,11 @@ function Screvi:upload(sources, silent)
     end
 
     logger.info("Screvi: sent", sent, "highlights,", added, "new")
+    -- Time read in a book Screvi didn't have yet can land now.
+    if sent > 0 and next(self.reading_pending) then
+        local ok, err = pcall(self.flushReading, self)
+        if not ok then logger.warn("Screvi: reading flush failed:", err) end
+    end
     if silent then return end
 
     local msg
